@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>小鸟穿管子 · 即开即玩</title>
+<style>
+  :root {
+    --paper: #f6f3ec;
+    --ink: #23282d;
+    --ink-3: #8b949c;
+    --brand: #2f5d50;
+    --accent: #c8834a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #14181b;
+    overflow: hidden;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+  }
+  canvas {
+    display: block;
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+    touch-action: none;
+    cursor: pointer;
+  }
+  #hud {
+    position: fixed;
+    left: 0; right: 0;
+    bottom: 10px;
+    text-align: center;
+    color: rgba(255, 255, 255, .32);
+    font-size: 12px;
+    letter-spacing: .04em;
+    pointer-events: none;
+  }
+  #hud b { color: rgba(255, 255, 255, .55); font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+<div id="hud"><b>空格 / 点击 / 触摸</b> 起跳　·　<b>M</b> 静音　·　<b>P</b> 暂停　·　<b>R</b> 重开</div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   一、调参区：手感全在这里，改完刷新即可
+   ============================================================ */
+const CFG = {
+  W: 360,                 // 逻辑宽（竖屏，经典比例）
+  H: 640,
+
+  gravity: 0.42,          // 每帧向下的加速度（px/帧²）
+  flap: -7.6,             // 起跳瞬间赋予的向上速度
+  maxFall: 11,            // 下落速度上限，防止"直坠"手感
+
+  speed0: 2.15,           // 初始横移速度（px/帧）
+  speedUp: 0.022,         // 每得 1 分加速多少
+  speedMax: 3.30,         // 速度上限
+
+  gap0: 152,              // 初始管缝高度
+  gapMin: 116,            // 最难时的管缝
+  gapTighten: 1.9,        // 每得 1 分管缝收窄多少
+
+  pipeW: 62,              // 管子宽度
+  spacing: 196,           // 相邻两组管子的水平间距
+
+  birdX: 96,              // 小鸟固定横坐标
+  birdR: 13,              // 碰撞半径（比视觉略小，手感更宽容）
+  ceilPad: 30,            // 顶部留白
+  floorH: 84,             // 地面高度
+
+  groundScroll: 2.15,     // 地面滚动（与管道同步）
+  shakeOnHit: 9           // 撞死时震屏像素
+};
+
+/* ============================================================
+   二、画布与自适应
+   ============================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d', { alpha: false });
+let viewScale = 1;
+
+function resize() {
+  const pad = 24;
+  const availW = Math.max(200, window.innerWidth - pad * 2);
+  const availH = Math.max(260, window.innerHeight - pad * 2 - 24);
+  // 保持 360:640 的固定比例，等比缩放，两侧/上下留黑
+  viewScale = Math.min(availW / CFG.W, availH / CFG.H);
+  const cssW = Math.round(CFG.W * viewScale);
+  const cssH = Math.round(CFG.H * viewScale);
+
+  cv.style.width = cssW + 'px';
+  cv.style.height = cssH + 'px';
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  cv.width = Math.round(cssW * dpr);
+  cv.height = Math.round(cssH * dpr);
+
+  // 之后所有绘制都用逻辑坐标（0..360 / 0..640），由这里统一放大
+  ctx.setTransform(dpr * viewScale, 0, 0, dpr * viewScale, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  draw();
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+
+/* ============================================================
+   三、音效：WebAudio 现搓，不加载任何文件
+   ============================================================ */
+let audioCtx = null;
+let muted = false;
+function initAudio() {
+  if (audioCtx) return;
+  try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audioCtx = null; }
+}
+function beep(freq, dur, type, gain) {
+  if (muted || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.setValueAtTime(freq, t);
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(gain == null ? 0.09 : gain, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t + dur + 0.02);
+}
+const sfx = {
+  flap()  { beep(560, 0.09, 'triangle', 0.07); },
+  score() { beep(880, 0.10, 'sine', 0.09); setTimeout(() => beep(1180, 0.10, 'sine', 0.07), 70); },
+  hit()   { beep(150, 0.16, 'sawtooth', 0.10); },
+  fall()  { beep(90, 0.30, 'sine', 0.08); }
+};
+
+/* ============================================================
+   四、游戏状态
+   ============================================================ */
+const STATE = { READY: 'ready', PLAY: 'play', DYING: 'dying', OVER: 'over' };
+
+const G = {
+  state: STATE.READY,
+  bird: { y: 0, v: 0, rot: 0 },
+  pipes: [],
+  score: 0,
+  best: 0,
+  groundX: 0,
+  frames: 0,
+  shake: 0,
+  paused: false,
+  overAt: 0,
+  lastT: 0,
+  acc: 0,
+  // 视觉用
+  puffs: [],
+  popT: 0
+};
+
+try { G.best = parseInt(localStorage.getItem('flappy.best') || '0', 10) || 0; } catch (e) { G.best = 0; }
+
+const TITLE = { ready: '准备中', play: '游戏中', dying: '坠落中', over: '已结束' };
+function setState(s) {
+  G.state = s;
+  document.title = '小鸟穿管子 · ' + (TITLE[s] || s);
+}
+
+function reset() {
+  setState(STATE.READY);
+  G.bird.y = CFG.H * 0.42;
+  G.bird.v = 0;
+  G.bird.rot = 0;
+  G.pipes.length = 0;
+  G.score = 0;
+  G.frames = 0;
+  G.shake = 0;
+  G.puffs.length = 0;
+  G.popT = 0;
+  G.paused = false;
+}
+
+function startPlay() {
+  setState(STATE.PLAY);
+  G.bird.v = CFG.flap;
+  G.frames = 0;
+  spawnPipe(CFG.W + 80);
+  sfx.flap();
+  spawnPuffs();
+}
+
+/* ============================================================
+   五、管道
+   ============================================================ */
+function currentGap() {
+  return Math.max(CFG.gapMin, CFG.gap0 - G.score * CFG.gapTighten);
+}
+function currentSpeed() {
+  return Math.min(CFG.speedMax, CFG.speed0 + G.score * CFG.speedUp);
+}
+
+function spawnPipe(x) {
+  const gap = currentGap();
+  const minCenter = CFG.ceilPad + gap / 2 + 18;
+  const maxCenter = CFG.H - CFG.floorH - gap / 2 - 18;
+  // 不做完全随机：与上一组的高度差有上限，避免出现"必死"的连跳
+  let center = minCenter + Math.random() * (maxCenter - minCenter);
+  const last = G.pipes[G.pipes.length - 1];
+  if (last) {
+    const limit = 190;
+    const d = center - last.center;
+    if (Math.abs(d) > limit) center = last.center + Math.sign(d) * limit;
+    center = Math.max(minCenter, Math.min(maxCenter, center));
+  }
+  G.pipes.push({ x, center, gap, passed: false });
+}
+
+/* 粒子：起跳时的小气团 */
+function spawnPuffs() {
+  for (let i = 0; i < 4; i++) {
+    G.puffs.push({
+      x: CFG.birdX - 8,
+      y: G.bird.y + 6,
+      vx: -1.2 - Math.random() * 1.4,
+      vy: 0.4 + Math.random() * 0.8,
+      r: 2 + Math.random() * 3,
+      life: 1
+    });
+  }
+}
+
+/* ============================================================
+   六、物理与判定（固定步长，跟刷新率无关）
+   ============================================================ */
+const STEP = 1000 / 60;
+
+function step() {
+  G.frames++;
+
+  /* --- 准备态：小鸟原地浮动 --- */
+  if (G.state === STATE.READY) {
+    // 小鸟停在面板下方，别被挡住
+    G.bird.y = CFG.H * 0.60 + Math.sin(G.frames / 18) * 7;
+    G.bird.rot = Math.sin(G.frames / 18) * 0.10;
+    G.groundX = (G.groundX - CFG.groundScroll) % 24;
+    updatePuffs();
+    return;
+  }
+
+  /* --- 坠落态：撞了之后往下掉，不判定 --- */
+  if (G.state === STATE.DYING) {
+    G.bird.v = Math.min(CFG.maxFall, G.bird.v + CFG.gravity);
+    G.bird.y += G.bird.v;
+    G.bird.rot = Math.min(Math.PI / 2, G.bird.rot + 0.12);
+    if (G.bird.y > CFG.H - CFG.floorH - CFG.birdR) {
+      G.bird.y = CFG.H - CFG.floorH - CFG.birdR;
+      setState(STATE.OVER);
+      G.overAt = performance.now();
+      saveBest();
+    }
+    if (G.shake > 0) G.shake *= 0.86;
+    updatePuffs();
+    return;
+  }
+
+  if (G.state === STATE.OVER) {
+    if (G.shake > 0) G.shake *= 0.86;
+    updatePuffs();
+    return;
+  }
+
+  /* --- 游玩态 --- */
+  const speed = currentSpeed();
+
+  // 小鸟
+  G.bird.v = Math.min(CFG.maxFall, G.bird.v + CFG.gravity);
+  G.bird.y += G.bird.v;
+  // 姿态：上升抬头，下落低头，平滑插值
+  const targetRot = Math.max(-0.48, Math.min(1.15, G.bird.v * 0.075));
+  G.bird.rot += (targetRot - G.bird.rot) * 0.22;
+
+  // 天花板
+  if (G.bird.y < CFG.ceilPad * 0.4) {
+    G.bird.y = CFG.ceilPad * 0.4;
+    G.bird.v = Math.max(G.bird.v, 0);
+  }
+
+  // 管道移动与生成
+  for (const p of G.pipes) p.x -= speed;
+  if (G.pipes.length && G.pipes[0].x + CFG.pipeW < -40) G.pipes.shift();
+  const lastX = G.pipes.length ? G.pipes[G.pipes.length - 1].x : -Infinity;
+  if (lastX < CFG.W - CFG.spacing) spawnPipe(CFG.W + CFG.pipeW / 2);
+
+  // 计分：通过管心
+  for (const p of G.pipes) {
+    if (!p.passed && p.x + CFG.pipeW / 2 < CFG.birdX) {
+      p.passed = true;
+      G.score++;
+      G.popT = 1;
+      sfx.score();
+    }
+  }
+
+  // 地面滚动
+  G.groundX = (G.groundX - speed) % 24;
+
+  // 碰撞
+  if (G.bird.y + CFG.birdR >= CFG.H - CFG.floorH) { G.bird.y = CFG.H - CFG.floorH - CFG.birdR; die(); return; }
+  for (const p of G.pipes) {
+    if (hitPipe(p)) { die(); return; }
+  }
+
+  if (G.popT > 0) G.popT -= 0.06;
+  updatePuffs();
+}
+
+function hitPipe(p) {
+  const bx = CFG.birdX, by = G.bird.y, r = CFG.birdR;
+  const half = CFG.pipeW / 2;
+  // 水平不重叠就跳过
+  if (bx + r < p.x - half || bx - r > p.x + half) return false;
+  // 圆 vs 上下两块矩形：最近的竖直距离
+  const topBottom = p.center - p.gap / 2;
+  const botTop = p.center + p.gap / 2;
+  if (by - r < topBottom) return true;
+  if (by + r > botTop) return true;
+  return false;
+}
+
+function die() {
+  if (G.state !== STATE.PLAY) return;
+  setState(STATE.DYING);
+  G.bird.v = Math.min(0, G.bird.v) - 1.2;
+  G.shake = CFG.shakeOnHit;
+  sfx.hit();
+  setTimeout(() => { if (G.state === STATE.DYING) sfx.fall(); }, 180);
+}
+
+function saveBest() {
+  if (G.score > G.best) {
+    G.best = G.score;
+    try { localStorage.setItem('flappy.best', String(G.best)); } catch (e) {}
+  }
+}
+
+function updatePuffs() {
+  for (let i = G.puffs.length - 1; i >= 0; i--) {
+    const f = G.puffs[i];
+    f.x += f.vx; f.y += f.vy; f.vy += 0.02; f.life -= 0.045;
+    if (f.life <= 0) G.puffs.splice(i, 1);
+  }
+}
+
+/* ============================================================
+   七、绘制
+   ============================================================ */
+function draw() {
+  const W = CFG.W, H = CFG.H;
+
+  ctx.save();
+  if (G.shake > 0.4) {
+    ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+  }
+
+  drawSky();
+  drawHills();
+  drawPipes();
+  drawGround();
+  drawPuffs();
+  drawBird();
+  drawScore();
+
+  ctx.restore();
+
+  drawOverlay();
+}
+
+/* 天空：清晨渐变，颜色沿用"纸感"那套 */
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, CFG.H);
+  g.addColorStop(0, '#cfe3dc');
+  g.addColorStop(0.45, '#e9e2cf');
+  g.addColorStop(1, '#f6f3ec');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, CFG.W, CFG.H);
+}
+
+/* 远景两层，视差（只随地面滚动，不随管道速度变，避免抖动） */
+function drawHills() {
+  const base = CFG.H - CFG.floorH;
+  ctx.fillStyle = 'rgba(47,93,80,.16)';
+  ctx.beginPath();
+  ctx.moveTo(-20, base);
+  for (let x = -20; x <= CFG.W + 20; x += 6) {
+    const y = base - 78 - Math.sin((x + G.groundX * 4) / 74) * 26 - Math.sin((x + 40) / 31) * 10;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(CFG.W + 20, base);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(47,93,80,.26)';
+  ctx.beginPath();
+  ctx.moveTo(-20, base);
+  for (let x = -20; x <= CFG.W + 20; x += 6) {
+    const y = base - 40 - Math.sin((x + G.groundX * 7) / 42) * 16;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(CFG.W + 20, base);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function roundRect(x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function drawPipes() {
+  for (const p of G.pipes) {
+    const half = CFG.pipeW / 2;
+    const x = p.x - half;
+    const topH = p.center - p.gap / 2;
+    const botY = p.center + p.gap / 2;
+    const botH = CFG.H - CFG.floorH - botY;
+
+    // 管身
+    ctx.fillStyle = '#2f5d50';
+    roundRect(x, -30, CFG.pipeW, topH + 30, 6); ctx.fill();
+    roundRect(x, botY, CFG.pipeW, botH + 6, 6); ctx.fill();
+
+    // 管身高光（左侧一条亮边，制造圆柱感）
+    ctx.fillStyle = 'rgba(255,255,255,.14)';
+    roundRect(x + 5, -30, 9, topH + 30, 4); ctx.fill();
+    roundRect(x + 5, botY, 9, botH + 6, 4); ctx.fill();
+
+    // 管口
+    const capH = 20, capW = CFG.pipeW + 10;
+    ctx.fillStyle = '#264c41';
+    roundRect(x - 5, topH - capH, capW, capH, 5); ctx.fill();
+    roundRect(x - 5, botY, capW, capH, 5); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.10)';
+    roundRect(x + 1, topH - capH + 3, 9, capH - 6, 3); ctx.fill();
+    roundRect(x + 1, botY + 3, 9, capH - 6, 3); ctx.fill();
+  }
+}
+
+function drawGround() {
+  const y = CFG.H - CFG.floorH;
+  ctx.fillStyle = '#e2dcc9';
+  ctx.fillRect(0, y, CFG.W, CFG.floorH);
+
+  // 草皮边
+  ctx.fillStyle = '#3f6d5c';
+  ctx.fillRect(0, y, CFG.W, 10);
+  ctx.fillStyle = 'rgba(0,0,0,.10)';
+  ctx.fillRect(0, y + 10, CFG.W, 3);
+
+  // 斜纹滚动
+  ctx.strokeStyle = 'rgba(35,40,45,.10)';
+  ctx.lineWidth = 8;
+  for (let x = G.groundX - 24; x < CFG.W + 24; x += 24) {
+    ctx.beginPath();
+    ctx.moveTo(x, y + CFG.floorH);
+    ctx.lineTo(x + 24, y + 14);
+    ctx.stroke();
+  }
+}
+
+function drawPuffs() {
+  for (const f of G.puffs) {
+    ctx.globalAlpha = Math.max(0, f.life) * 0.5;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBird() {
+  const x = CFG.birdX, y = G.bird.y;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(G.bird.rot);
+
+  // 影子
+  ctx.fillStyle = 'rgba(0,0,0,.10)';
+  ctx.beginPath();
+  ctx.ellipse(1, 3, 15, 13, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 身体
+  ctx.fillStyle = '#e0a15a';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 15, 13, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 肚皮
+  ctx.fillStyle = '#f2d5ae';
+  ctx.beginPath();
+  ctx.ellipse(-1, 3.5, 10, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 翅膀：起跳后一小段时间扇得快
+  const flapPhase = (G.frames % 12) / 12;
+  const wing = G.state === STATE.PLAY ? Math.sin(flapPhase * Math.PI * 2) * 5 : Math.sin(G.frames / 8) * 3;
+  ctx.fillStyle = '#c8834a';
+  ctx.beginPath();
+  ctx.ellipse(-3, 1 + wing * 0.4, 8, 5.5, -0.35, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#23282d';
+  ctx.beginPath();
+  ctx.arc(7, -4, 2.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(7.9, -4.9, 0.9, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 喙
+  ctx.fillStyle = '#d9762f';
+  ctx.beginPath();
+  ctx.moveTo(13, -1);
+  ctx.lineTo(21, 1.5);
+  ctx.lineTo(13, 4);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawScore() {
+  if (G.state === STATE.PLAY || G.state === STATE.DYING || G.state === STATE.OVER) {
+    const pop = 1 + G.popT * 0.18;
+    ctx.save();
+    ctx.translate(CFG.W / 2, 92);
+    ctx.scale(pop, pop);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 52px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(255,253,248,.92)';
+    ctx.lineJoin = 'round';
+    ctx.strokeText(String(G.score), 0, 0);
+    ctx.fillStyle = '#23282d';
+    ctx.fillText(String(G.score), 0, 0);
+    ctx.restore();
+  }
+}
+
+/* 半透明遮罩层：准备 / 结束 / 暂停 */
+function drawOverlay() {
+  const W = CFG.W, H = CFG.H;
+
+  if (G.state === STATE.READY) {
+    ctx.fillStyle = 'rgba(246,243,236,.55)';
+    ctx.fillRect(0, 0, W, H);
+
+    const py = 92;
+    panel(W / 2 - 136, py, 272, 186);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#23282d';
+    ctx.font = '700 30px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('小鸟穿管子', W / 2, py + 44);
+    ctx.font = '400 14px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = '#5b656d';
+    ctx.fillText('点一下 或 按空格 开始', W / 2, py + 82);
+    ctx.fillStyle = '#c8834a';
+    ctx.font = '600 13px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('按一次 = 向上扇一下，别撞管子', W / 2, py + 120);
+    ctx.fillStyle = '#8b949c';
+    ctx.font = '400 13px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('最高分 ' + G.best, W / 2, py + 156);
+    return;
+  }
+
+  if (G.state === STATE.OVER) {
+    ctx.fillStyle = 'rgba(246,243,236,.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    panel(W / 2 - 140, 150, 280, 250);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#23282d';
+    ctx.font = '700 22px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('这一局结束了', W / 2, 190);
+
+    ctx.font = '700 64px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = '#2f5d50';
+    ctx.fillText(String(G.score), W / 2, 252);
+
+    ctx.font = '400 13px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = '#8b949c';
+    ctx.fillText('得分', W / 2, 292);
+
+    const isNew = G.score > 0 && G.score >= G.best;
+    ctx.font = '600 15px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = isNew ? '#c8834a' : '#5b656d';
+    ctx.fillText(isNew ? '新纪录！' : '最高分 ' + G.best, W / 2, 330);
+
+    ctx.fillStyle = '#23282d';
+    ctx.font = '600 14px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('点一下 / 空格　再来一局', W / 2, 368);
+    return;
+  }
+
+  if (G.paused) {
+    ctx.fillStyle = 'rgba(20,24,27,.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f6f3ec';
+    ctx.font = '700 28px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillText('已暂停', W / 2, H / 2 - 14);
+    ctx.font = '400 14px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'rgba(246,243,236,.7)';
+    ctx.fillText('按 P 继续', W / 2, H / 2 + 24);
+  }
+}
+
+function panel(x, y, w, h) {
+  ctx.save();
+  ctx.shadowColor = 'rgba(35,40,45,.18)';
+  ctx.shadowBlur = 24;
+  ctx.shadowOffsetY = 8;
+  ctx.fillStyle = '#fffdf8';
+  roundRect(x, y, w, h, 18);
+  ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(35,40,45,.10)';
+  ctx.lineWidth = 1;
+  roundRect(x, y, w, h, 18);
+  ctx.stroke();
+}
+
+/* ============================================================
+   八、输入
+   ============================================================ */
+function onFlap() {
+  initAudio();
+  if (G.paused) return;
+
+  if (G.state === STATE.READY) { startPlay(); return; }
+  if (G.state === STATE.OVER) {
+    // 结束 0.4 秒内不响应，避免把"最后一跳"带进新一局
+    if (performance.now() - G.overAt < 400) return;
+    reset();
+    startPlay();
+    return;
+  }
+  if (G.state === STATE.PLAY) {
+    G.bird.v = CFG.flap;
+    spawnPuffs();
+    sfx.flap();
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    onFlap();
+  } else if (e.code === 'KeyM') {
+    muted = !muted;
+  } else if (e.code === 'KeyP') {
+    if (G.state === STATE.PLAY) G.paused = !G.paused;
+  } else if (e.code === 'KeyR') {
+    reset();
+  }
+});
+
+cv.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  // 只认真人操作：脚本派发的合成事件 isTrusted 为 false，否则自动截图工具
+  // 每截一张图就会"点"一下，把准备界面直接顶掉
+  if (e.isTrusted === false) return;
+  onFlap();
+});
+
+// 移动端：阻止双击缩放与长按菜单
+document.addEventListener('gesturestart', (e) => e.preventDefault());
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// 切到后台自动暂停，回来不会"瞬移"撞死
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && G.state === STATE.PLAY) G.paused = true;
+});
+
+/* ============================================================
+   九、主循环（固定步长 + 累加器）
+   ============================================================ */
+function loop(t) {
+  if (!G.lastT) G.lastT = t;
+  let dt = t - G.lastT;
+  G.lastT = t;
+  if (dt > 250) dt = 250;          // 切后台回来时别一次补几十帧
+
+  if (!G.paused) {
+    G.acc += dt;
+    let guard = 0;
+    while (G.acc >= STEP && guard < 5) {
+      step();
+      G.acc -= STEP;
+      guard++;
+    }
+    if (guard >= 5) G.acc = 0;
+  }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* 启动 */
+reset();
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
