@@ -87,6 +87,17 @@ const CFG = {
 };
 
 /* ============================================================
+   一·B、里程碑参数
+   —— 刻意和 CFG 分开：改这里只影响"庆祝的强度"，不影响手感难度。
+   minor/every = 每多少分来一次小里程碑；major/every = 每多少分算一次大关。
+   major 优先：100 也是 20 的倍数，判定顺序必须是大关在前。
+   ============================================================ */
+const MILESTONE = {
+  minor: { every: 20,  dur: 0.55, shake: 0, gain: 1.0 },  // dur 秒，越大闪得越久
+  major: { every: 100, dur: 1.30, shake: 6, gain: 1.8 }   // gain = 音量倍数，明显更响
+};
+
+/* ============================================================
    二、画布与自适应
    ============================================================ */
 const cv = document.getElementById('cv');
@@ -126,9 +137,9 @@ function initAudio() {
   if (audioCtx) return;
   try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audioCtx = null; }
 }
-function beep(freq, dur, type, gain) {
+function beep(freq, dur, type, gain, when) {
   if (muted || !audioCtx) return;
-  const t = audioCtx.currentTime;
+  const t = audioCtx.currentTime + (when || 0);
   const osc = audioCtx.createOscillator();
   const g = audioCtx.createGain();
   osc.type = type || 'sine';
@@ -144,7 +155,26 @@ const sfx = {
   flap()  { beep(560, 0.09, 'triangle', 0.07); },
   score() { beep(880, 0.10, 'sine', 0.09); setTimeout(() => beep(1180, 0.10, 'sine', 0.07), 70); },
   hit()   { beep(150, 0.16, 'sawtooth', 0.10); },
-  fall()  { beep(90, 0.30, 'sine', 0.08); }
+  fall()  { beep(90, 0.30, 'sine', 0.08); },
+
+  // 小里程碑：两声清脆的"叮—叮"，短促、不吵
+  milestoneMinor() {
+    const g = MILESTONE.minor.gain;
+    beep(988,  0.10, 'sine', 0.09 * g, 0);
+    beep(1319, 0.20, 'sine', 0.08 * g, 0.09);
+  },
+
+  // 大关：上行四连 + 一个高音收尾 + 一层低频轰鸣
+  // 关键是那条低频（110Hz）：它让"大关"在听感上和 20 分的"叮"完全不是一类东西
+  milestoneMajor() {
+    const g = MILESTONE.major.gain;
+    beep(110,  0.50, 'sine',     0.12 * g, 0);      // 低频轰鸣
+    beep(523,  0.12, 'square',   0.07 * g, 0);
+    beep(659,  0.12, 'square',   0.07 * g, 0.10);
+    beep(784,  0.12, 'square',   0.08 * g, 0.20);
+    beep(1047, 0.16, 'square',   0.08 * g, 0.30);
+    beep(1568, 0.45, 'sine',     0.10 * g, 0.42);   // 高音拖尾
+  }
 };
 
 /* ============================================================
@@ -167,7 +197,14 @@ const G = {
   acc: 0,
   // 视觉用
   puffs: [],
-  popT: 0
+  popT: 0,
+  // 里程碑特效
+  flash: 0,          // 1 → 0 的衰减值，>0 时才绘制，平时零开销
+  flashDecay: 0,
+  flashMajor: false,
+  milestoneText: '',
+  milestoneT: 0,
+  textDecay: 0
 };
 
 try { G.best = parseInt(localStorage.getItem('flappy.best') || '0', 10) || 0; } catch (e) { G.best = 0; }
@@ -190,6 +227,10 @@ function reset() {
   G.puffs.length = 0;
   G.popT = 0;
   G.paused = false;
+  G.flash = 0;
+  G.flashMajor = false;
+  G.milestoneText = '';
+  G.milestoneT = 0;
 }
 
 function startPlay() {
@@ -248,6 +289,10 @@ const STEP = 1000 / 60;
 
 function step() {
   G.frames++;
+
+  // 里程碑特效衰减（跟固定步长走，与刷新率无关；不影响任何玩法逻辑）
+  if (G.flash > 0) G.flash = Math.max(0, G.flash - G.flashDecay);
+  if (G.milestoneT > 0) G.milestoneT = Math.max(0, G.milestoneT - G.textDecay);
 
   /* --- 准备态：小鸟原地浮动 --- */
   if (G.state === STATE.READY) {
@@ -310,6 +355,7 @@ function step() {
       G.score++;
       G.popT = 1;
       sfx.score();
+      checkMilestone(G.score);
     }
   }
 
@@ -324,6 +370,28 @@ function step() {
 
   if (G.popT > 0) G.popT -= 0.06;
   updatePuffs();
+}
+
+/* 里程碑判定：只在"刚过一管、分数刚加 1"时调用一次
+   顺序很重要——100 同时是 20 的倍数，所以要先判大关，
+   否则 100 分会退化成一次普通小里程碑。 */
+function checkMilestone(score) {
+  if (score <= 0) return;
+  const isMajor = score % MILESTONE.major.every === 0;
+  const isMinor = !isMajor && score % MILESTONE.minor.every === 0;
+  if (!isMinor && !isMajor) return;
+
+  const cfg = isMajor ? MILESTONE.major : MILESTONE.minor;
+
+  G.flash = 1;
+  G.flashMajor = isMajor;
+  G.flashDecay = 1 / (cfg.dur * 60);              // 60fps 下刚好 cfg.dur 秒走完
+  G.milestoneText = isMajor ? score + ' 分 · 大关' : score + ' 分';
+  G.milestoneT = 1;
+  G.textDecay = 1 / (Math.min(cfg.dur, 1.0) * 60); // 文字比光先淡完
+  if (cfg.shake > 0) G.shake = Math.max(G.shake, cfg.shake);
+
+  if (isMajor) sfx.milestoneMajor(); else sfx.milestoneMinor();
 }
 
 function hitPipe(p) {
@@ -384,7 +452,76 @@ function draw() {
 
   ctx.restore();
 
+  drawFlash();          // 屏幕闪效：不跟随震屏，覆盖整块画布
+  drawMilestoneText();  // 中间那行字
   drawOverlay();
+}
+
+/* ============================================================
+   七·B、里程碑特效绘制
+   ============================================================ */
+function drawFlash() {
+  if (G.flash <= 0) return;
+  const a = G.flash;                 // 1 → 0
+  const major = G.flashMajor;
+  const cx = CFG.W / 2, cy = CFG.H * 0.42;
+
+  // 1) 全屏染光：大关 0.80 alpha，小里程碑 0.42——肉眼一眼能分开
+  ctx.fillStyle = major
+    ? 'rgba(255,226,150,' + (a * 0.80).toFixed(3) + ')'
+    : 'rgba(255,248,228,' + (a * 0.42).toFixed(3) + ')';
+  ctx.fillRect(0, 0, CFG.W, CFG.H);
+
+  // 2) 扩散光环：大关放两圈、线更粗、扩得更远
+  const p = 1 - a;
+  const offsets = major ? [0, 0.38] : [0];
+  for (let k = 0; k < offsets.length; k++) {
+    // 注意用 < 0 而不是 <= 0：触发那一帧 p=0，若跳过，峰值就只剩一片白光没有圈
+    const tt = Math.max(0, Math.min(1, p - offsets[k]));
+    if (tt < 0) continue;
+    const rad = 30 + tt * (major ? 560 : 330);
+    const alpha = (1 - tt) * (major ? 0.95 : 0.85);
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(1, (major ? 16 : 7) * (1 - tt * 0.6));
+    ctx.strokeStyle = major
+      ? 'rgba(255,186,72,' + alpha.toFixed(3) + ')'
+      : 'rgba(255,232,176,' + alpha.toFixed(3) + ')';
+    ctx.stroke();
+  }
+
+  // 3) 大关再加一层暖色暗角，制造"炸开"的重量感
+  if (major) {
+    const g = ctx.createRadialGradient(cx, cy, CFG.H * 0.18, cx, cy, CFG.H * 0.75);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(1, 'rgba(120,70,10,' + (a * 0.30).toFixed(3) + ')');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, CFG.W, CFG.H);
+  }
+}
+
+function drawMilestoneText() {
+  if (G.milestoneT <= 0) return;
+  const t = G.milestoneT;            // 1 → 0
+  const major = G.flashMajor;
+  const pop = 1 + (1 - t) * (major ? 0.45 : 0.25);   // 由大缩到正常
+  const rise = (1 - t) * 26;
+
+  ctx.save();
+  ctx.translate(CFG.W / 2, CFG.H * 0.42 - rise);
+  ctx.scale(pop, pop);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.globalAlpha = Math.min(1, t * 1.6);
+  ctx.font = '700 ' + (major ? 40 : 26) + 'px "Segoe UI", "Microsoft YaHei", sans-serif';
+  ctx.lineWidth = major ? 10 : 7;
+  ctx.strokeStyle = 'rgba(255,253,248,.92)';
+  ctx.lineJoin = 'round';
+  ctx.strokeText(G.milestoneText, 0, 0);
+  ctx.fillStyle = major ? '#c8834a' : '#2f5d50';
+  ctx.fillText(G.milestoneText, 0, 0);
+  ctx.restore();
+  ctx.globalAlpha = 1;
 }
 
 /* 天空：清晨渐变，颜色沿用"纸感"那套 */
